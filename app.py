@@ -195,11 +195,54 @@ def create_gis_map(
     fit_to_alignment=False
 ): 
 
-    # Load GIS layers
-    parcels = load_layer(
+    # Load GIS layers. Keep the complete parcel layer available for
+    # screening, but display only acquired parcels with usable parcel data.
+    all_parcels = load_layer(
         DATA_PATH,
         "original_land_parcels"
     )
+
+    required_parcel_fields = {"parcel_id", "land_status"}
+    missing_parcel_fields = required_parcel_fields.difference(
+        all_parcels.columns
+    )
+    if missing_parcel_fields:
+        raise ValueError(
+            "The original_land_parcels layer is missing required field(s): "
+            + ", ".join(sorted(missing_parcel_fields))
+        )
+
+    acquired_statuses = {"acquired", "fully acquired", "already acquired"}
+    normalized_status = (
+        all_parcels["land_status"]
+        .fillna("")
+        .astype(str)
+        .str.strip()
+        .str.casefold()
+    )
+    has_parcel_id = (
+        all_parcels["parcel_id"]
+        .fillna("")
+        .astype(str)
+        .str.strip()
+        .ne("")
+    )
+    has_geometry = (
+        all_parcels.geometry.notna()
+        & ~all_parcels.geometry.is_empty
+    )
+
+    parcels = all_parcels.loc[
+        normalized_status.isin(acquired_statuses)
+        & has_parcel_id
+        & has_geometry
+    ].copy()
+
+    if parcels.empty:
+        st.warning(
+            "No acquired land parcels with a parcel ID and valid geometry "
+            "were found in the reference data."
+        )
 
     forests = load_layer(
         DATA_PATH,
@@ -216,7 +259,11 @@ def create_gis_map(
         "pipelines"
     )
 
-    # Convert layers to WGS 84
+    # Preserve full source extent for a stable map center, even though only
+    # acquired parcels are drawn on the map.
+    map_extent = all_parcels.to_crs(epsg=4326)
+
+    # Convert displayed layers to WGS 84
     parcels = parcels.to_crs(epsg=4326)
     forests = forests.to_crs(epsg=4326)
     facilities = facilities.to_crs(epsg=4326)
@@ -231,8 +278,8 @@ def create_gis_map(
             epsg=4326
         )
 
-    # Calculate map center
-    bounds = parcels.total_bounds
+    # Calculate map center from the complete source parcel extent.
+    bounds = map_extent.total_bounds
 
     center_lat = (bounds[1] + bounds[3]) / 2
     center_lon = (bounds[0] + bounds[2]) / 2
@@ -268,16 +315,35 @@ def create_gis_map(
         control=True
     ).add_to(m)
 
-    # Land parcels
-    folium.GeoJson(
-        parcels,
-        name="Land Parcels",
-        style_function=lambda feature: {
-            "color": "#64748b",
-            "weight": 1,
-            "fillOpacity": 0.05
-        }
-    ).add_to(m)
+    # Acquired land parcels with parcel records
+    if not parcels.empty:
+        folium.GeoJson(
+            parcels,
+            name="Acquired Land Parcels",
+            style_function=lambda feature: {
+                "color": "#a16207",
+                "weight": 1.5,
+                "fillColor": "#facc15",
+                "fillOpacity": 0.35
+            },
+            tooltip=folium.GeoJsonTooltip(
+                fields=[
+                    field for field in (
+                        "parcel_id", "owner_type", "land_status", "area_ha"
+                    ) if field in parcels.columns
+                ],
+                aliases=[
+                    alias for field, alias in (
+                        ("parcel_id", "Parcel ID:"),
+                        ("owner_type", "Owner Type:"),
+                        ("land_status", "Land Status:"),
+                        ("area_ha", "Area (ha):")
+                    ) if field in parcels.columns
+                ],
+                localize=True,
+                sticky=True
+            )
+        ).add_to(m)
 
     # Forest areas
     folium.GeoJson(
@@ -302,6 +368,11 @@ def create_gis_map(
     ).add_to(m)
 
     # Production facilities
+    facility_group = folium.FeatureGroup(
+        name="Production Facilities",
+        show=True
+    ).add_to(m)
+
     for _, row in facilities.iterrows():
 
         point = row.geometry
@@ -309,13 +380,14 @@ def create_gis_map(
         folium.CircleMarker(
             location=[point.y, point.x],
             radius=5,
-            color="red",
+            color="#b91c1c",
             fill=True,
-            fill_opacity=0.8,
+            fill_color="#ef4444",
+            fill_opacity=0.9,
             tooltip=str(
                 row.get("facility_name", "Facility")
             )
-        ).add_to(m)
+        ).add_to(facility_group)
 
 
     # User-drawn pipeline alignment
@@ -399,6 +471,127 @@ def create_gis_map(
 
     # Layer control
     folium.LayerControl().add_to(m)
+
+    # Map legend. Optional analysis layers are added only when present.
+    legend_items = [
+        ("polygon", "#facc15", "#a16207", "Acquired land parcels"),
+        ("polygon", "#22c55e", "#15803d", "Forest areas"),
+        ("line", "#2563eb", None, "Existing pipelines"),
+        ("point", "#ef4444", "#b91c1c", "Production facilities"),
+    ]
+
+    if drawn_pipeline_gdf is not None and not drawn_pipeline_gdf.empty:
+        legend_items.append(
+            ("line", "#dc2626", None, "Proposed pipeline alignment")
+        )
+
+    if row_gdf is not None and not row_gdf.empty:
+        legend_items.append(
+            ("polygon", "#fb923c", "#ea580c", "Generated ROW corridor")
+        )
+
+    if acquisition_gdf is not None and not acquisition_gdf.empty:
+        legend_items.append(
+            ("polygon", "#ef4444", "#dc2626", "ROW-affected land parcels")
+        )
+
+    if (
+        forest_intersection_gdf is not None
+        and not forest_intersection_gdf.empty
+    ):
+        legend_items.append(
+            ("polygon", "#22c55e", "#166534", "ROW-affected forest areas")
+        )
+
+    legend_rows = []
+    for symbol_type, fill_color, border_color, label in legend_items:
+        if symbol_type == "line":
+            symbol = (
+                f'<span class="legend-symbol legend-line" '
+                f'style="border-top-color:{fill_color};"></span>'
+            )
+        elif symbol_type == "point":
+            symbol = (
+                f'<span class="legend-symbol legend-point" '
+                f'style="background:{fill_color};'
+                f'border-color:{border_color};"></span>'
+            )
+        else:
+            symbol = (
+                f'<span class="legend-symbol legend-polygon" '
+                f'style="background:{fill_color};'
+                f'border-color:{border_color};"></span>'
+            )
+
+        legend_rows.append(
+            f'<div class="legend-row">{symbol}'
+            f'<span>{label}</span></div>'
+        )
+
+    legend_html = f"""
+    <div id="map-legend" class="map-legend">
+      <div class="legend-title">Map Legend</div>
+      {"".join(legend_rows)}
+    </div>
+    <style>
+      .map-legend {{
+        position: fixed;
+        bottom: 28px;
+        left: 12px;
+        z-index: 9999;
+        min-width: 205px;
+        max-width: 270px;
+        max-height: 38vh;
+        overflow-y: auto;
+        padding: 10px 12px;
+        background: rgba(255, 255, 255, 0.95);
+        border: 1px solid rgba(71, 85, 105, 0.45);
+        border-radius: 6px;
+        box-shadow: 0 1px 5px rgba(0, 0, 0, 0.25);
+        color: #1f2937;
+        font-family: Arial, sans-serif;
+        font-size: 12px;
+      }}
+      .legend-title {{
+        margin-bottom: 7px;
+        font-size: 13px;
+        font-weight: 700;
+      }}
+      .legend-row {{
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin: 5px 0;
+        line-height: 1.25;
+      }}
+      .legend-symbol {{
+        display: inline-block;
+        flex: 0 0 18px;
+        width: 18px;
+        height: 12px;
+        box-sizing: border-box;
+      }}
+      .legend-polygon {{ border: 2px solid; border-radius: 2px; }}
+      .legend-line {{ height: 0; border-top: 3px solid; }}
+      .legend-point {{
+        width: 11px;
+        height: 11px;
+        flex-basis: 11px;
+        margin: 0 3px;
+        border: 2px solid;
+        border-radius: 50%;
+      }}
+      @media (max-width: 600px) {{
+        .map-legend {{
+          bottom: 18px;
+          left: 8px;
+          min-width: 175px;
+          font-size: 11px;
+        }}
+      }}
+    </style>
+    """
+    m.get_root().html.add_child(folium.Element(legend_html))
 
     # Zoom to an imported alignment
     if fit_to_alignment and drawn_pipeline_gdf is not None:
